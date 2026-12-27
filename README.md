@@ -65,6 +65,24 @@ npm run render        # CLI 直接将 data/b50.json 渲染为 output/b50.mp4
 npm run render:demo   # 快速渲染 2 首演示片段
 ```
 
+## 手机群 Bot：群里发「生成B50视频」，手机 App 直接渲染
+
+本仓库现已包含 **Mai预览节点 App 的手机 B50 渲染扩展** 与 **HoshinoBot 服务端桥接**：
+
+- 群成员发送 `生成B50视频` → 机器人用 maimaiDX 绑定的成绩生成 B50Data → 手机上的「Mai预览节点」App 在常驻 WebView Worker 内完成皮肤/谱面渲染、混音、H.264+Opus 编码与 MP4 封装 → 回传后由机器人发到群里。
+- 不需要 Termux、不需要电脑开机、不需要云端渲染；三套内置皮肤与谱面引擎直接复用本仓库代码。
+- 实测（Mi 10 Pro）：完整 50 首默认档 960×540@30fps，**4 分 44 秒渲染完成**，成品 6 分 30 秒 / 81.9 MiB。
+- 部署、档位、调试接口、测试与已知边界详见 **[phone/README.md](phone/README.md)**；协议契约见 [phone/b50-web/CONTRACT.md](phone/b50-web/CONTRACT.md)；服务端代码留档在 [hoshino/mai_preview/](hoshino/mai_preview/)。
+
+```text
+phone/
+  b50-web/     手机 Worker 源码（render-core / skin-browser / audio-mix / worker / build.mjs / dist）
+  android/     Mai预览节点 App 1.5.0 改动文件（LocalServer.java、worker.html、Manifest、build.sh）
+  apk/         构建好的 APK（本地产物，未入 git）
+  README.md    部署、使用、实测与排障
+hoshino/mai_preview/   HoshinoBot 服务端改动（b50_bridge.py、phone_bridge.py、mai_preview.py、单测）
+```
+
 ## 开源致谢与许可
 
 - 谱面解析与实时渲染引擎基于 [Lxns-Network/maimai-prober-frontend](https://github.com/Lxns-Network/maimai-prober-frontend)（`@lxns-network/maimai-chart-engine`）。

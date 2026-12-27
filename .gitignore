@@ -15,3 +15,15 @@ cloudflare-r2-cache/node_modules/
 *.wav
 !assets/chart/*.wav
 !editor/public/assets/maimai/chart/*.wav
+
+# B50 手机渲染：APK、测试输出与本地依赖不入库（dist/b50-worker.js 入库便于直接打包 APK）
+phone/apk/
+phone/b50-web/test/out/
+phone/b50-web/test/render-core-out/
+phone/b50-web/test/render-core-dist/
+phone/b50-web/.render-core-cache/
+phone/b50-web/node_modules/
+!phone/b50-web/dist/
+!phone/b50-web/dist/b50-worker.js
+__pycache__/
+*.pyc

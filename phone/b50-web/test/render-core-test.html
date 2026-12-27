@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>B50 render-core Worker Render Test</title>
+<style>body{font-family:ui-monospace,Consolas,monospace;background:#111;color:#ddd;padding:16px}pre{white-space:pre-wrap}</style>
+</head>
+<body>
+<h3>B50 render-core 真 Worker 渲染测试（OffscreenCanvas + ImageBitmap）</h3>
+<pre id="out">running…</pre>
+<script>
+  const out = document.getElementById("out");
+  const worker = new Worker("/test/render-core-dist/render-core-test.worker.js" + location.search);
+  worker.onmessage = function (e) {
+    if (e.data && e.data.type === "log") out.textContent += "\n" + e.data.message;
+  };
+  worker.onerror = function (e) {
+    const msg = "[worker.onerror] " + (e.message || "") + " @ " + (e.filename || "") + ":" + (e.lineno || 0);
+    out.textContent += "\n" + msg;
+    try { fetch("/__log", { method: "POST", body: msg }); } catch (err) {}
+  };
+</script>
+</body>
+</html>

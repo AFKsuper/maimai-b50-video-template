@@ -1,0 +1,1097 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>手机渲染工作页 — maimai 60fps 常驻</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#08080f; color:#e7e7ef; font:14px/1.55 system-ui,"Segoe UI",sans-serif; padding:12px; }
+  h1 { font-size:16px; margin:0 0 2px; }
+  .sub { color:#8b8ba3; font-size:12px; margin-bottom:10px; }
+  .card { background:#13131e; border:1px solid #232338; border-radius:12px; padding:12px 14px; margin-bottom:10px; }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:99px; background:#6ee7a0; margin-right:6px; vertical-align:middle; }
+  .dot.off { background:#ff6b81; }
+  .dot.busy { background:#ffd166; }
+  .kv { display:flex; justify-content:space-between; font-size:12.5px; color:#a8a8c0; gap:10px; margin:2px 0; }
+  .kv b { color:#fff; font-variant-numeric:tabular-nums; text-align:right; }
+  .bar { height:8px; background:#1e1e2e; border-radius:99px; overflow:hidden; margin:8px 0 6px; }
+  .bar > i { display:block; height:100%; width:0%; background:linear-gradient(90deg,#4f6ef7,#7d5cff); transition:width .25s; }
+  #log { font:11.5px/1.5 ui-monospace,Consolas,monospace; color:#9ad0a0; white-space:pre-wrap; word-break:break-all; max-height:280px; overflow:auto; }
+  #stage { display:none; }
+  .ok { color:#6ee7a0; }
+  button { background:#1b1b2b; color:#e7e7ef; border:1px solid #2c2c44; border-radius:8px; padding:8px 12px; font:13px inherit; cursor:pointer; }
+  .warn { color:#ffd166; font-size:12px; }
+</style>
+</head>
+<body>
+  <h1>手机渲染工作页</h1>
+  <div class="sub">打开一次就行 · 编码在 Worker 里跑，切后台、锁屏都不会停</div>
+
+  <div class="card">
+    <div class="kv"><span><span id="dot" class="dot off"></span><b id="stateText">连接中…</b></span><b id="pollText">—</b></div>
+    <div class="bar"><i id="prog"></i></div>
+    <div class="kv"><span id="curText">空闲等待任务</span><span id="detailText">—</span></div>
+  </div>
+
+  <div class="card">
+    <div class="kv"><span>编码位置</span><b class="ok">Worker（不受后台节流）</b></div>
+    <div class="kv"><span>屏幕常亮</span><b id="wakeText">—</b></div>
+    <div class="kv"><span>已完成任务</span><b id="doneText">0</b></div>
+    <div class="kv"><span>失败任务</span><b id="failText">0</b></div>
+    <div class="kv"><span>本页版本</span><b id="verText">—</b></div>
+  </div>
+
+  <div class="card">
+    <div class="kv" style="margin-bottom:8px"><span>任务日志</span><button id="clearBtn" style="padding:4px 10px;font-size:12px">清空</button></div>
+    <div id="log"></div>
+  </div>
+
+  <div id="stage"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  const qs = new URLSearchParams(location.search);
+  // 桥接服务地址：默认取手机可直达的局域网地址（与页面的 host 一致，仅换端口）
+  const DEFAULT_BRIDGE = `${location.protocol}//${location.hostname}:8778`;
+  const BRIDGE   = (qs.get('bridge') || DEFAULT_BRIDGE).replace(/\/+$/, '');
+  const TOKEN    = qs.get('token') || 'YOUR_SECRET_TOKEN';
+  const INTERVAL = Math.max(1000, Number(qs.get('interval')) || 3000);   // 空队列时的轮询间隔
+  const BUSY_GAP = Math.max(500,  Number(qs.get('busyGap'))  || 1500);  // 有任务在跑时的轮询间隔
+  const PX       = Math.min(1440, Math.max(200, Math.round(Number(qs.get('px')) || 720)));
+  const FPS      = Math.max(1, Math.min(120, Math.round(Number(qs.get('fps')) || 60)));
+  const BITRATE  = Math.min(12000e3, Math.max(200e3, Math.round(Number(qs.get('bitrate')) || 1600e3)));
+  // 单条任务最长等待：Worker 里全曲编码实测约 3-4 倍实时，2:44 的曲子约 50s；给足余量。
+  const JOB_TIMEOUT_MS = Math.max(60000, Number(qs.get('jobTimeout')) || 600000);
+  // 手机本地落盘端点（由 Mai预览节点 App 的 LocalServer 提供，监听 127.0.0.1:8780）。
+  // 传 save=0 可以关掉，只编码不落盘。
+  const SAVE_URL = (() => {
+    const raw = (qs.get('save') || '').trim();
+    if (['0', 'off', 'false', 'no'].includes(raw.toLowerCase())) return '';
+    if (raw && !['1', 'on', 'true', 'yes'].includes(raw.toLowerCase())) return raw;
+    return 'http://127.0.0.1:8780/save';
+  })();
+  const VERSION = 'worker-4';
+
+  const el = (id) => document.getElementById(id);
+  const logBox = el('log'), progEl = el('prog');
+  const dot = el('dot'), stateText = el('stateText'), pollText = el('pollText');
+  const curText = el('curText'), detailText = el('detailText');
+  const wakeText = el('wakeText');
+  const doneText = el('doneText'), failText = el('failText'), verText = el('verText');
+
+  let doneCount = 0, failCount = 0, busy = false;
+  let emptyPolls = 0;
+
+  function log(m) {
+    const t = new Date().toTimeString().slice(0, 8);
+    // 同时打到 console：App 的 WebViewHost 会把 console 转发到 logcat，
+    // 这样才能在不盯着手机屏幕的情况下查「音轨为什么没拿到」。
+    try { console.log('[mai_preview] ' + m); } catch (e) { /* ignore */ }
+    logBox.textContent += `[${t}] ${m}\n`;
+    logBox.scrollTop = logBox.scrollHeight;
+    if (logBox.textContent.length > 40000) {
+      logBox.textContent = logBox.textContent.slice(-30000);
+    }
+  }
+  el('clearBtn').onclick = () => { logBox.textContent = ''; };
+
+  function setState(kind, text) {
+    dot.className = 'dot' + (kind === 'ok' ? '' : kind === 'busy' ? ' busy' : ' off');
+    stateText.textContent = text;
+  }
+
+  /* ---------------- 屏幕常亮：Wake Lock ----------------
+     有了 Worker 之后这一条不再是「编码不停」的前提，只是让屏幕别自己灭掉，
+     方便人瞄一眼进度。拿不到也不影响任务。 */
+  let wakeLock = null;
+  async function acquireWakeLock() {
+    try {
+      if (!('wakeLock' in navigator)) { wakeText.textContent = '不支持'; return; }
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeText.textContent = '已开启';
+      wakeLock.addEventListener('release', () => { wakeText.textContent = '已释放'; });
+    } catch (e) {
+      wakeText.textContent = '未开启';
+    }
+  }
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible') {
+      if (!wakeLock || wakeLock.released) acquireWakeLock();
+    }
+  });
+
+  /* ---------------- 后台保活：canvas → 静音 video 常驻播放 ----------------
+     为什么需要：Chrome for Android 把切到后台的标签判为「后台标签页」后，
+     会限制 setTimeout / setInterval 的调度（实测 36 秒内轮询就停）。
+     页面一停轮询，服务器就认为工作页掉线，watchdog 只能反复拉起。
+
+     对策：让页面一直「在播一段视频」。Chrome 对正在播放媒体的标签页
+     不做后台节流，这样即使页面被判 hidden，2 秒轮询也照常跑。
+
+     为什么不用 AudioContext 振荡器（v1 方案，已废弃）：
+     AudioContext.resume() 必须有用户手势。页面被 watchdog 自动拉起时
+     没有手势，state 永远是 suspended，保活完全不生效 —— 实测就是这样。
+
+     为什么用 canvas.captureStream()：
+     一个静音（muted=true）的 <video> 播 canvas 流，不需要用户手势就能
+     play() 成功。实测这条路径会让页面的媒体参与度生效、AudioContext
+     也跟着变成 running，是唯一可靠的免手势保活手段。
+
+     开销：2x2 像素、每秒 1 帧，肉眼不可见（1px 大小、透明度 0.01），
+     对渲染和成片音轨都没有影响 —— 成片音轨是编码器在 Worker 里
+     单独合成的，与这里的播放无关。 */
+  let kaVideo = null, kaStream = null, kaTimer = null;
+  function startKeepAlive() {
+    try {
+      if (kaVideo && !kaVideo.paused) return;         // 已经在跑
+      if (!kaVideo) {
+        const c = document.createElement('canvas');
+        c.width = 2; c.height = 2;
+        const g = c.getContext('2d');
+        // 每秒重画一次，保证 canvas 流持续有帧输出（否则浏览器可能判为空流）
+        kaTimer = setInterval(() => {
+          g.fillStyle = g.fillStyle === '#000' ? '#001' : '#000';
+          g.fillRect(0, 0, 2, 2);
+        }, 1000);
+        kaStream = c.captureStream(1);
+
+        kaVideo = document.createElement('video');
+        kaVideo.muted = true;              // 静音，不占音频焦点、不出声
+        kaVideo.playsInline = true;
+        kaVideo.loop = true;
+        kaVideo.setAttribute('muted', '');
+        kaVideo.setAttribute('playsinline', '');
+        // 1px 大小 + 透明度 0.01：看得见才算「在播」，但人眼几乎察觉不到
+        kaVideo.style.cssText =
+          'position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0.01;' +
+          'pointer-events:none;z-index:-1';
+        document.body.appendChild(kaVideo);
+        kaVideo.srcObject = kaStream;
+        kaVideo.addEventListener('pause', () => setTimeout(startKeepAlive, 1000));
+        kaVideo.addEventListener('ended', () => setTimeout(startKeepAlive, 1000));
+      }
+      const p = kaVideo.play();
+      if (p && p.catch) p.catch((e) => log(`⚠ 后台保活播放被拒：${e.message}`));
+      log('后台保活已开启（canvas 视频流）');
+    } catch (e) {
+      log(`⚠ 后台保活启动失败：${e.message}（后台可能被节流）`);
+    }
+  }
+  // 任何交互再试一次（不是必需，只是双保险）。
+  document.addEventListener('pointerdown', startKeepAlive);
+  document.addEventListener('touchstart', startKeepAlive, { passive: true });
+  // 从后台回来时如果被暂停过，重新播。
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') startKeepAlive();
+  });
+  // 启动 + 每 10 秒自检（被系统暂停后能自己恢复）。
+  startKeepAlive();
+  setInterval(() => {
+    if (!kaVideo || kaVideo.paused) startKeepAlive();
+  }, 10000);
+  // 暴露给外部排查用（不影响业务）。
+  window.__bg = {
+    ctx: () => (kaVideo ? (kaVideo.paused ? 'paused' : 'playing') : 'null'),
+    ticks: () => emptyPolls,
+    hidden: () => document.visibilityState,
+    kick: () => { startKeepAlive(); return kaVideo && !kaVideo.paused ? 'playing' : 'failed'; },
+  };
+
+  /* ---------------- 与服务器的通信 ---------------- */
+  async function fetchTask() {
+    const r = await fetch(`${BRIDGE}/api/task?token=${encodeURIComponent(TOKEN)}`, { cache: 'no-store' });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  }
+
+  function report(payload) {
+    // 汇报失败不影响主流程：任务的成败最终由成品是否落进手机决定。
+    try {
+      fetch(`${BRIDGE}/api/report?token=${encodeURIComponent(TOKEN)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }).catch(() => {});
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ---------------- 告诉服务器「这支已经躺在手机里了」 ----------------
+     服务器收到后记一笔账（stored_count 与 _archived_index.json），批量预渲染
+     才能跳过已完成的曲目、谱面确认才能直接让 Agent 把现成的传上来。
+
+     这条路刻意不读 App 配置里的 BRIDGE：
+     页面自己就知道 BRIDGE 和 TOKEN，落盘成功就地补一发，少一个会漏配的断点。 */
+  function notifyStored(payload) {
+    try {
+      fetch(`${BRIDGE}/api/stored?token=${encodeURIComponent(TOKEN)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }).then((r) => {
+        if (!r.ok) log(`  ⚠ 上报「已存手机」失败：HTTP ${r.status}`);
+      }).catch((e) => log(`  ⚠ 上报「已存手机」失败：${e.message}`));
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ---------------- 把服务器下发的任务 URL 交给 Worker ----------------
+     服务器下发的就是 encoder-worker.js 的地址（参数已带全：id/diff/px/fps/
+     bitrate/save/notify…），这里只需要保证它是绝对地址并补一个文件名。
+    这样服务器改参数依旧生效，本页不需要跟着改。 */
+  function workerUrlFor(task) {
+    const u = new URL(task.url, location.href);
+    const p = u.searchParams;
+    const id = p.get('id') || task.chart_id;
+    const diff = p.get('diff') || task.diff;
+    if (!p.has('name')) p.set('name', `${id}_${diff}.mp4`);
+    // 画布尺寸由 Worker 内部 setSize 钉死，dpr 保持 1，免得像素面积被放大 6 倍
+    if (!p.has('dpr')) p.set('dpr', '1');
+    u.search = p.toString();
+    return u.toString();
+  }
+
+  /* ---------------- 把成品写进手机存储 ----------------
+     走 127.0.0.1:8780（App 的 LocalServer）——纯粹的 loopback，
+     一个字节都不出手机，也不经过服务器。Worker 里做同样的事会被 CORS 挡掉，
+     主线程这里做是同源请求，实测可通。 */
+  async function saveBlob(msg) {
+    const saveUrl = SAVE_URL;
+    if (!saveUrl) return { ok: true, path: null };   // 显式关掉落盘
+    const sep = saveUrl.includes('?') ? '&' : '?';
+    const qs = new URLSearchParams({
+      name: msg.name,
+      chart_id: String(msg.chartId),
+      diff: String(msg.diff),
+    });
+    try {
+      const r = await fetch(saveUrl + sep + qs.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'video/mp4' },
+        body: new Blob([msg.buffer], { type: 'video/mp4' }),
+      });
+      const text = await r.text();
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch (e) { /* 非 JSON 就留原文 */ }
+      if (!r.ok || (parsed && parsed.ok === false)) {
+        return { ok: false, error: `HTTP ${r.status} ${String(text).slice(0, 120)}` };
+      }
+      return { ok: true, path: (parsed && parsed.path) || null };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  }
+
+  /* ---------------- 音轨：主线程下载 + 解码，PCM 递给 Worker ----------------
+     为什么解码放在主线程：Worker 作用域里没有 AudioContext / OfflineAudioContext
+     （实测 hasAudioContext=false、hasOfflineAC=false），而 AudioDecoder 只能解裸
+     AAC/Opus 帧，解不了 mp3 容器。主线程两样都有，解成 PCM 之后交给 Worker，
+     Worker 再把它编成 AAC 塞进同一个 MP4 —— 这样成片在手机端就是带声音的，
+     不需要服务器事后补轨。
+
+     为什么音轨要经本机服务转一手：音轨放在 astrodx-charts.saop.cc，对方没发
+     Access-Control-Allow-Origin，浏览器直连必被 CORS 挡死（实测 fetch 报
+     "Failed to fetch"，同一 URL 用 curl 却是 200）。App 的 LocalServer 提供了
+     同源代理 /audio/<id>.mp3?src=...，先代下并缓存，这里再取就是同源请求。
+
+     拿不到音轨不算失败：静默降级成无声成片，服务器入库时还有一道 ffmpeg
+     补轨兜底（audio_mux.py）。 */
+  const audioCache = new Map();      // chartId -> Promise<解码结果>，同一首只解一次
+
+  function decodeAudioFile(arrayBuffer) {
+    // 固定 48kHz：AAC 编码器对 44100/48000 都支持，而 OfflineAudioContext 会在
+    // decodeAudioData 时自动重采样，省得后面还要自己算采样率。用 Offline 而不是
+    // 普通 AudioContext，是因为它不需要用户手势、也永远不会被自动播放策略挂起。
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) throw new Error('本机没有 OfflineAudioContext');
+    const ctx = new OAC(1, 1, 48000);
+    return new Promise((resolve, reject) => {
+      // 老版 Chrome 只支持回调式，新版返回 Promise，两种都兜住
+      const maybe = ctx.decodeAudioData(arrayBuffer, resolve, reject);
+      if (maybe && typeof maybe.then === 'function') maybe.then(resolve, reject);
+    });
+  }
+
+  async function loadAudio(task, audioUrl) {
+    const id = String(task.chart_id);
+    if (audioCache.has(id)) return audioCache.get(id);
+    const p = (async () => {
+      // 同源代理。src 用服务器下发的原始地址（它知道每首歌在哪个分片目录）。
+      const proxy = `/audio/${encodeURIComponent(id)}.mp3?src=${encodeURIComponent(audioUrl)}`;
+      const t0 = Date.now();
+      // 拉音轨要重试：跑一夜批量时手机网络偶发抖一下（实测出现过
+      // `Failed to fetch` 和读超时），一次失败就让这支成片永久无声太亏。
+      // 代理端点本身在白名单/地址出错时会快速回 4xx，那种重试也没用，直接抛。
+      let r = null, lastErr = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          r = await fetch(proxy);
+          if (r.ok) { lastErr = null; break; }
+          if (r.status >= 400 && r.status < 500) {
+            throw new Error(`音轨下载失败 HTTP ${r.status}`);
+          }
+          lastErr = new Error(`音轨下载失败 HTTP ${r.status}`);
+        } catch (e) {
+          if (String(e && e.message || e).indexOf('HTTP 4') >= 0) throw e;
+          lastErr = e;
+        }
+        r = null;
+        if (attempt < 3) {
+          log(`  · 音轨下载失败，${attempt * 2}s 后重试（${attempt}/3）：${String((lastErr && lastErr.message) || lastErr)}`);
+          await new Promise((ok) => setTimeout(ok, attempt * 2000));
+        }
+      }
+      if (!r) throw lastErr || new Error('音轨下载失败');
+      const buf = await r.arrayBuffer();
+      const dlMs = Date.now() - t0;
+      // decodeAudioData 会把传入的 ArrayBuffer「取用」掉（byteLength 归零），
+      // 所以体积要在解码前记下来，否则日志会显示 0.0 MB。
+      const bytes = buf.byteLength;
+      const ab = await decodeAudioFile(buf);
+      const chans = [];
+      for (let c = 0; c < ab.numberOfChannels; c++) chans.push(ab.getChannelData(c));
+      log(`  音轨就绪 ${(bytes / 1048576).toFixed(1)} MB · ` +
+          `${ab.sampleRate}Hz ${ab.numberOfChannels}ch · ${ab.duration.toFixed(1)}s · 下载 ${dlMs}ms`);
+      return {
+        sampleRate: 48000,
+        numberOfChannels: ab.numberOfChannels,
+        durationMs: Math.round(ab.duration * 1000),
+        channels: chans,
+      };
+    })();
+    audioCache.set(id, p);
+    // 失败不要留缓存，下次还能重试
+    p.catch(() => audioCache.delete(id));
+    return p;
+  }
+
+  /* ---------------- 跑一条任务 ---------------- */
+  function runOneTask(task) {
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      const label = `${task.chart_id} 槽${task.diff}`;
+      curText.textContent = `#${task.chart_id} 槽${task.diff} 编码中`;
+      report({ request_id: task.request_id, phase: 'start', chart_id: task.chart_id, diff: task.diff });
+
+      let worker = null;
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(beat);
+        clearInterval(timer);
+        try { if (worker) worker.terminate(); } catch (e) { /* ignore */ }
+        resolve({ ok: ok });
+      };
+
+      // 编码期间本页不再轮询 /api/task，靠心跳汇报让服务器知道「工作页还在、正在忙」，
+      // 否则服务器的工作页存活判定会因为长时间没有请求而误报掉线。
+      let lastBeat = Date.now();
+      const beat = setInterval(() => {
+        if (Date.now() - lastBeat > 8000) {
+          lastBeat = Date.now();
+          report({ request_id: task.request_id, phase: 'working', chart_id: task.chart_id, diff: task.diff });
+        }
+      }, 2000);
+
+      let lastState = null;
+      const timer = setInterval(() => {
+        const s = lastState;
+        if (s) {
+          const pct = s.totalFrames ? (s.frames / s.totalFrames * 100) : 0;
+          progEl.style.width = pct.toFixed(1) + '%';
+          const secs = ((Date.now() - t0) / 1000).toFixed(0);
+          detailText.textContent = `${s.phase} ${s.frames}/${s.totalFrames} · ${secs}s`;
+        }
+        if (Date.now() - t0 > JOB_TIMEOUT_MS) {
+          failCount++; failText.textContent = failCount;
+          curText.textContent = `${label} 超时`;
+          log(`✗ ${task.chart_id} 槽${task.diff} 超过 ${(JOB_TIMEOUT_MS / 1000) | 0}s 未完成`);
+          report({ request_id: task.request_id, phase: 'error', error: 'timeout' });
+          finish(false);
+        }
+      }, 700);
+
+      try {
+        worker = new Worker(workerUrlFor(task));
+      } catch (e) {
+        failCount++; failText.textContent = failCount;
+        log(`✗ 无法创建编码 Worker：${e.message}`);
+        report({ request_id: task.request_id, phase: 'error', error: `worker spawn: ${e.message}` });
+        finish(false);
+        return;
+      }
+
+      worker.onmessage = (ev) => {
+        const s = ev.data || {};
+
+        // Worker 解不了 mp3（没有 AudioContext），向主线程要 PCM。
+        // 失败也要回一条，让 Worker 走无声路径而不是干等到超时。
+        if (s.type === 'need-audio') {
+          const audioUrl = (() => {
+            try { return new URL(task.url, location.href).searchParams.get('audio') || ''; }
+            catch (e) { return ''; }
+          })();
+          if (!audioUrl) {
+            worker.postMessage({ type: 'audio', reqId: s.reqId, ok: false });
+            return;
+          }
+          loadAudio(task, audioUrl).then((a) => {
+            // 复制一份再转移所有权：AudioBuffer 的 channelData 不一定可转移
+            // （Chrome 里它可能不是普通 ArrayBuffer），而且缓存里那份要留着
+            // 给同一首歌的下一次渲染复用，不能让转移把它 detach 掉。
+            const copies = a.channels.map((c) => new Float32Array(c));
+            try {
+              worker.postMessage({
+                type: 'audio', reqId: s.reqId, ok: true,
+                sampleRate: a.sampleRate,
+                numberOfChannels: a.numberOfChannels,
+                durationMs: a.durationMs,
+                channels: copies,
+              }, copies.map((c) => c.buffer));
+            } catch (e) {
+              worker.postMessage({ type: 'audio', reqId: s.reqId, ok: false, error: String(e && e.message || e) });
+            }
+          }).catch((e) => {
+            const why = String((e && e.message) || e);
+            log(`  ⚠ 音轨不可用（成片将无声）：${why}`);
+            worker.postMessage({ type: 'audio', reqId: s.reqId, ok: false, error: why });
+          });
+          return;
+        }
+
+        // Worker 把编好的字节递过来，由这里（主线程、和页面同源）落盘。
+        // Worker 里直接跨源 POST 到 127.0.0.1:8780 会被 CORS 挡掉。
+        if (s.type === 'blob') {
+          saveBlob(s).then((res) => {
+            if (res.ok) {
+              const mb = ((s.buffer.byteLength || 0) / 1048576).toFixed(1);
+              log(`  已存进手机：${res.path || s.name}（${mb} MB）`);
+              // 落盘成了就立刻告诉服务器「这支有了」——这是服务器唯一能知道
+              // 手机目录里有什么的途径（它连不进手机的 8780）。
+              notifyStored({
+                request_id: task.request_id,
+                chart_id: s.chartId,
+                diff: s.diff,
+                name: s.name,
+                path: res.path || '',
+                size: (s.buffer && s.buffer.byteLength) || 0,
+                // 正解音命中时刻（毫秒，成片音轨坐标）。服务器补音轨时按它混
+                // answer.wav —— 手机端 AudioEncoder 不支持 AAC，混不了音。
+                se_pos_ms: s.sePosMs && s.sePosMs.length ? JSON.stringify(s.sePosMs) : undefined,
+                se_vol: typeof s.seVol === 'number' ? s.seVol : undefined,
+              });
+            } else {
+              log(`  ⚠ 存进手机失败：${res.error}`);
+            }
+            report({
+              request_id: task.request_id,
+              phase: res.ok ? 'done' : 'error',
+              bytes: s.buffer ? s.buffer.byteLength : 0,
+              error: res.ok ? undefined : `save: ${res.error}`,
+            });
+            if (res.ok) {
+              doneCount++; doneText.textContent = doneCount;
+              curText.textContent = `${label} 完成`;
+            } else {
+              failCount++; failText.textContent = failCount;
+              curText.textContent = `${label} 存盘失败`;
+            }
+            finish(res.ok);
+          });
+          return;
+        }
+
+        if (s.note) log(`  · ${s.note}`);
+        if (s.type !== 'state') return;
+        lastState = s;
+
+        if (s.phase === 'done') {
+          // 走到这里说明这次没配置落盘（save=0），编码完就算完事
+          const mb = ((s.bytes || 0) / 1048576).toFixed(1);
+          doneCount++; doneText.textContent = doneCount;
+          curText.textContent = `${label} 完成`;
+          detailText.textContent = `${mb} MB · ${((Date.now() - t0) / 1000).toFixed(0)}s`;
+          log(`✓ ${task.chart_id}_${task.diff}.mp4 ${mb} MB`);
+          report({ request_id: task.request_id, phase: 'done', bytes: s.bytes });
+          finish(true);
+          return;
+        }
+
+        if (s.phase === 'error') {
+          failCount++; failText.textContent = failCount;
+          curText.textContent = `${label} 编码失败`;
+          detailText.textContent = String(s.error || '').slice(0, 60);
+          log(`✗ ${task.chart_id} 槽${task.diff} 编码失败：${s.error}`);
+          report({ request_id: task.request_id, phase: 'error', error: String(s.error || 'encode failed') });
+          finish(false);
+        }
+      };
+      worker.onerror = (e) => {
+        failCount++; failText.textContent = failCount;
+        const why = (e && (e.message || e.filename)) || 'worker error';
+        curText.textContent = `${label} 编码失败`;
+        log(`✗ 编码 Worker 异常：${why}`);
+        report({ request_id: task.request_id, phase: 'error', error: String(why) });
+        finish(false);
+      };
+      worker.onmessageerror = () => log('  ⚠ Worker 消息无法反序列化（忽略）');
+    });
+  }
+
+  /* =====================================================================
+     B50 渲染分支（fork/phone/b50-web/CONTRACT.md 第 2/3/4/5 节）
+     - 任务 kind === 'b50'：new Worker('/b50/b50-worker.js')，init 后由 Worker 的
+       need-audio 向本页要 PCM（本页主线程才有 OfflineAudioContext.decodeAudioData）。
+     - 进度/租约：POST {BRIDGE}/b50/report；任何 state 到达立即刷新，另加 4s 定时心跳，
+       Worker 长时间准备音频/上传时也不会让服务器误判掉线。
+     - 成品：Worker 递回 ArrayBuffer → Blob → POST {BRIDGE}/b50/upload 原始 MP4 字节。
+     - 原有 chart 任务（runOneTask/encoder-worker.js）完全不走这些代码。
+     ===================================================================== */
+  const B50_TIMEOUT_DEFAULT_MS = 2700000;     // 整任务默认上限 45 分钟；?b50Timeout=<ms> 可覆盖
+  const B50_UPLOAD_TIMEOUT_MS = 600000;       // /b50/upload 大文件（几十 MB）给 10 分钟
+  const B50_HEARTBEAT_MS = 4000;              // 工作中至少每 ~4s 上报一次（契约要求 <=10s 刷新租约）
+  const B50_AUDIO_FETCH_TIMEOUT_MS = 45000;   // 单次拉 /audio 或 /b50/... 音频的上限
+  const B50_SFX_FETCH_TIMEOUT_MS = 15000;     // 本地打点音 wav 读取上限
+  const B50_SONG_DEADLINE_MS = 52000;         // Worker 等音频默认 60s：拉取+回退+解码须在此时间内
+  const B50_SONG_SR = 48000;
+  // 契约第 4 节：11 个键名 → /b50/sfx/<文件名>
+  const B50_SFX_FILES = {
+    answer: 'answer.wav', tap: 'tap.wav', touch: 'touch.wav', break: 'break.wav',
+    slide: 'slide.wav', cheer: 'cheer.wav', ex: 'ex.wav', firework: 'firework.wav',
+    break_slide: 'break_slide.wav', break_slide_cheer: 'break_slide_cheer.wav', touch_hold: 'touch_hold.wav',
+  };
+  // 打点音解码结果全局缓存（跨任务复用）：key -> Promise<Float32Array|null>，存 48k 双声道交错母本。
+  // 每次回给 Worker 的是母本的副本（转移所有权不会 detach 缓存）。
+  const b50SfxMasterCache = new Map();
+  let b50SfxInflight = null;
+
+  function b50ErrText(e) {
+    if (e == null) return 'unknown error';
+    if (typeof e === 'string') return e;
+    return String(e.message || e);
+  }
+
+  /** AudioBuffer → 48k 双声道交错 Float32Array（L,R 交替；单声道复制到双声道；多声道取前两路）。 */
+  function b50ToInterleavedStereo(ab) {
+    const frames = ab.length;
+    const out = new Float32Array(frames * 2);
+    if (frames <= 0) return out;
+    const nch = ab.numberOfChannels;
+    const left = ab.getChannelData(0);
+    const right = nch > 1 ? ab.getChannelData(1) : left;
+    for (let i = 0, j = 0; i < frames; i++, j += 2) {
+      out[j] = left[i];
+      out[j + 1] = right[i];
+    }
+    return out;
+  }
+
+  /** 带超时 + 可被任务级 signal 中止的 fetch（响应头到达后清掉定时器）。 */
+  function b50FetchTimeout(url, init, ms, outerSignal) {
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { ctrl.abort(); } catch (e) { /* ignore */ } }, ms);
+    const onOuterAbort = () => { try { ctrl.abort(); } catch (e) { /* ignore */ } };
+    if (outerSignal) {
+      if (outerSignal.aborted) onOuterAbort();
+      else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+    };
+    return fetch(url, Object.assign({}, init || {}, { signal: ctrl.signal })).then((r) => {
+      cleanup();
+      return r;
+    }, (e) => {
+      cleanup();
+      if (timedOut) throw new Error('timeout ' + ms + 'ms');
+      if (ctrl.signal.aborted) throw new Error('aborted');
+      throw e;
+    });
+  }
+
+  function b50Report(payload) {
+    // 心跳/进度上报失败不能打断渲染；服务器以 /b50/upload 落盘为准。
+    try {
+      fetch(BRIDGE + '/b50/report?token=' + encodeURIComponent(TOKEN), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }).then((r) => {
+        if (!r.ok) log('  ⚠ B50 上报 HTTP ' + r.status + '（phase=' + payload.phase + '）');
+      }).catch(() => {});
+    } catch (e) { /* ignore */ }
+  }
+
+  /** 单个打点音：fetch /b50/sfx/<file>.wav → decodeAudioData(48k) → 交错双声道母本；失败返回 null。 */
+  function b50LoadSfxMaster(key) {
+    if (b50SfxMasterCache.has(key)) return b50SfxMasterCache.get(key);
+    const file = B50_SFX_FILES[key];
+    const p = (async () => {
+      try {
+        const r = await b50FetchTimeout('/b50/sfx/' + file, { cache: 'no-store' }, B50_SFX_FETCH_TIMEOUT_MS, null);
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const buf = await r.arrayBuffer();
+        const ab = await decodeAudioFile(buf);
+        const pcm = b50ToInterleavedStereo(ab);
+        log('  B50 打点音就绪 ' + key + '（' + file + '）：' + ab.sampleRate + 'Hz ' + ab.numberOfChannels + 'ch ' + ab.duration.toFixed(2) + 's → 交错 ' + (pcm.length / 2) + ' 帧');
+        return pcm;
+      } catch (e) {
+        log('  ⚠ B50 打点音 ' + key + ' 解码失败：' + b50ErrText(e));
+        return null;
+      }
+    })();
+    b50SfxMasterCache.set(key, p);
+    p.then((v) => { if (!v && b50SfxMasterCache.get(key) === p) b50SfxMasterCache.delete(key); });
+    return p;
+  }
+
+  /** 处理 need-audio kind='sfx'：并发解码 11 个 wav，回 {ok:true,buffers}（缺失的键省略）；全失败回 ok:false。 */
+  async function b50HandleSfx(reqId, sendReply) {
+    if (!b50SfxInflight) {
+      const keys = Object.keys(B50_SFX_FILES);
+      b50SfxInflight = Promise.all(keys.map((k) => b50LoadSfxMaster(k))).then((arr) => ({ keys: keys, arr: arr }), () => null);
+      // 本轮全部结束后允许下一轮重新尝试（失败的键已从缓存删除）
+      b50SfxInflight.then(() => { b50SfxInflight = null; }, () => { b50SfxInflight = null; });
+    }
+    const batch = await b50SfxInflight;
+    if (!batch) { sendReply(reqId, { ok: false, error: 'sfx decode failed' }, []); return; }
+    const buffers = {};
+    const transfers = [];
+    for (let i = 0; i < batch.keys.length; i++) {
+      const master = batch.arr[i];
+      if (!master || master.length < 2) continue;
+      const copy = new Float32Array(master);     // 回传副本，母本留给后续任务复用
+      buffers[batch.keys[i]] = copy;
+      transfers.push(copy.buffer);
+    }
+    if (!transfers.length) {
+      sendReply(reqId, { ok: false, error: 'all sfx unavailable' }, []);
+      return;
+    }
+    sendReply(reqId, { ok: true, buffers: buffers }, transfers);
+  }
+
+  /* ---------------- B50 单条任务 ---------------- */
+  function runOneB50Task(task) {
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      const jobId = String(task.job_id || '');
+      const outName = String(task.name || (jobId ? jobId + '.mp4' : 'b50.mp4'));
+      const label = 'B50 ' + jobId;
+      curText.textContent = label + ' 准备中';
+      detailText.textContent = 'preparing';
+      progEl.style.width = '0%';
+
+      let worker = null;
+      let settled = false;
+      let startedUpload = false;
+      let curPhase = 'preparing';
+      let lastState = { phase: 'preparing', frames: 0, totalFrames: 0 };
+      let uploadBytes = 0;
+      let beat = null, watch = null;
+      const jobAbort = new AbortController();
+
+      // 整任务超时：默认 45 分钟；?b50Timeout=<ms> 优先，其次任务自带的 timeout_ms（只能缩短不能放大）。
+      const rawB50Timeout = qs.get('b50Timeout');
+      const qsB50Timeout = rawB50Timeout != null && rawB50Timeout !== '' ? Number(rawB50Timeout) : NaN;
+      const hasQsTimeout = Number.isFinite(qsB50Timeout) && qsB50Timeout > 0;
+      let timeoutMs = hasQsTimeout ? Math.max(1000, qsB50Timeout) : B50_TIMEOUT_DEFAULT_MS;
+      if (!hasQsTimeout) {
+        const taskTimeout = Number(task.timeout_ms);
+        if (Number.isFinite(taskTimeout) && taskTimeout > 0) timeoutMs = Math.max(1000, Math.min(timeoutMs, taskTimeout));
+      }
+
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (beat) clearInterval(beat);
+        if (watch) clearInterval(watch);
+        try { jobAbort.abort(); } catch (e) { /* ignore */ }
+        try { if (worker) worker.terminate(); } catch (e) { /* ignore */ }
+        worker = null;
+        resolve({ ok: !!ok });
+      };
+
+      const b50Payload = (phase, extra) => {
+        const st = lastState || {};
+        const payload = {
+          job_id: jobId,
+          phase: phase,
+          frames: Number.isFinite(st.frames) ? st.frames : 0,
+          totalFrames: Number.isFinite(st.totalFrames) ? st.totalFrames : 0,
+          elapsed_ms: Math.round(Date.now() - t0),
+        };
+        if (typeof st.bytes === 'number') payload.bytes = st.bytes;
+        if (extra) Object.assign(payload, extra);
+        return payload;
+      };
+
+      const reportNow = (phase, extra) => {
+        if (settled && phase !== 'error' && phase !== 'done') return;
+        b50Report(b50Payload(phase, extra));
+      };
+
+      function failTask(reason) {
+        if (settled) return;
+        const why = String(reason || 'b50 failed');
+        failCount++; failText.textContent = failCount;
+        curText.textContent = label + ' 失败';
+        detailText.textContent = why.slice(0, 90);
+        log('✗ ' + label + ' 失败：' + why);
+        reportNow('error', { error: why });
+        finish(false);
+      }
+
+      const sendAudioReply = (reqId, fields, transfers) => {
+        if (settled || !worker) return;
+        try {
+          worker.postMessage(Object.assign({ type: 'audio', reqId: reqId }, fields || {}), transfers || []);
+        } catch (e) {
+          log('  ⚠ B50 回传音频消息失败：' + b50ErrText(e));
+        }
+      };
+
+      /* -------- 本 job 的音乐原始字节缓存（只存压缩 mp3，不存整首解码 PCM） -------- */
+      const songRawCache = new Map();
+      function fetchSongBytes(id) {
+        if (songRawCache.has(id)) return songRawCache.get(id);
+        const p = (async () => {
+          const primary = 'https://assets2.lxns.net/maimai/music/' + id + '.mp3';
+          const fallback = 'https://b50-cdn.bakapiano.com/maimai/music/' + id + '.mp3';
+          const sources = [primary, fallback];
+          const deadline = Date.now() + B50_SONG_DEADLINE_MS;
+          let lastErr = null;
+          for (let i = 0; i < sources.length; i++) {
+            if (jobAbort.signal.aborted) break;
+            const remaining = deadline - Date.now();
+            if (remaining < 1000) { lastErr = new Error('song fetch deadline exceeded'); break; }
+            const tag = i === 0 ? 'lxns' : 'b50-cdn';
+            const src = '/audio/' + encodeURIComponent(id) + '.mp3?src=' + encodeURIComponent(sources[i]);
+            try {
+              const r = await b50FetchTimeout(src, { cache: 'no-store' }, remaining, jobAbort.signal);
+              if (!r.ok) {
+                lastErr = new Error('HTTP ' + r.status);
+                log('  · B50 音轨 ' + id + ' ' + tag + ' 返回 HTTP ' + r.status);
+                continue;
+              }
+              const buf = await r.arrayBuffer();
+              if (!buf || buf.byteLength < 1000) {
+                lastErr = new Error('audio too small (' + (buf ? buf.byteLength : 0) + 'B)');
+                continue;
+              }
+              log('  B50 音轨 ' + id + ' 已取到（' + (buf.byteLength / 1048576).toFixed(1) + ' MB，来源 ' + tag + '）');
+              return buf;
+            } catch (e) {
+              lastErr = e;
+              log('  · B50 音轨 ' + id + ' ' + tag + ' 拉取失败：' + b50ErrText(e));
+            }
+          }
+          throw lastErr || new Error('song ' + id + ' unavailable');
+        })();
+        songRawCache.set(id, p);
+        p.catch(() => { if (songRawCache.get(id) === p) songRawCache.delete(id); });
+        return p;
+      }
+
+      async function handleSong(s, reqId) {
+        try {
+          const idRaw = s.lxnsMusicId;
+          const id = String(idRaw === undefined || idRaw === null ? '' : idRaw).trim();
+          if (!/^[0-9]{1,12}$/.test(id)) throw new Error('bad lxnsMusicId: ' + String(idRaw));
+          const raw = await fetchSongBytes(id);
+          if (settled) return;
+          // decodeAudioData 会取用（detach）入参：复制一份再解码，原始压缩字节留给同一 job 复用。
+          const ab = await decodeAudioFile(raw.slice(0));
+          const total = ab.length;
+          if (ab.sampleRate !== B50_SONG_SR) log('  ⚠ B50 音轨 ' + id + ' 解码采样率 ' + ab.sampleRate + 'Hz（预期 48000）');
+          if (!(total > 0)) throw new Error('decoded empty audio');
+          const seekSec = Number(s.seekSec);
+          const durationSec = Number(s.durationSec);
+          const startRaw = Number.isFinite(seekSec) ? Math.round(seekSec * B50_SONG_SR) : 0;
+          const startSample = Math.max(0, Math.min(total, startRaw));
+          const want = Number.isFinite(durationSec) && durationSec > 0 ? Math.round(durationSec * B50_SONG_SR) : (total - startSample);
+          const endSample = Math.min(total, startSample + Math.max(0, want));
+          const frames = Math.max(0, endSample - startSample);
+          const out = new Float32Array(frames * 2);
+          const nch = ab.numberOfChannels;
+          const left = ab.getChannelData(0);
+          const right = nch > 1 ? ab.getChannelData(1) : left;
+          for (let i = 0, j = 0; i < frames; i++, j += 2) {
+            const k = startSample + i;
+            out[j] = left[k];
+            out[j + 1] = right[k];
+          }
+          log('  B50 音轨 ' + id + ' 解码 ' + ab.duration.toFixed(2) + 's（' + nch + 'ch）→ 截取 [' + (startSample / B50_SONG_SR).toFixed(3) + 's, ' + (endSample / B50_SONG_SR).toFixed(3) + 's) 共 ' + frames + ' 帧 ' + (out.byteLength / 1048576).toFixed(1) + 'MB');
+          if (settled) return;
+          sendAudioReply(reqId, { ok: true, channels: out }, [out.buffer]);
+        } catch (e) {
+          if (settled) return;
+          log('  ⚠ B50 音乐不可用 ' + String(s && s.lxnsMusicId) + '：' + b50ErrText(e));
+          sendAudioReply(reqId, { ok: false, error: b50ErrText(e) }, []);
+        }
+      }
+
+      async function handleSlide(s, reqId) {
+        try {
+          const rawUrl = String((s && s.url) || '');
+          if (!rawUrl) throw new Error('need slide url');
+          let u;
+          try { u = new URL(rawUrl, location.origin + '/b50/'); } catch (e) { throw new Error('bad slide url: ' + rawUrl); }
+          // 只允许同源 8777 的 /b50/ 或 /audio/，不做任意外站代理；new URL 已把 ../ 归一。
+          if (u.origin !== location.origin) throw new Error('slide url not same-origin: ' + rawUrl);
+          if (!(u.pathname.indexOf('/b50/') === 0 || u.pathname.indexOf('/audio/') === 0)) throw new Error('slide url outside /b50/: ' + rawUrl);
+          const r = await b50FetchTimeout(u.pathname + u.search, { cache: 'no-store' }, B50_AUDIO_FETCH_TIMEOUT_MS, jobAbort.signal);
+          if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + u.pathname);
+          const buf = await r.arrayBuffer();
+          const ab = await decodeAudioFile(buf);
+          const pcm = b50ToInterleavedStereo(ab);
+          log('  B50 Slide BGM 就绪 ' + u.pathname + '：' + ab.sampleRate + 'Hz ' + ab.numberOfChannels + 'ch ' + ab.duration.toFixed(2) + 's → 交错 ' + (pcm.length / 2) + ' 帧');
+          if (settled) return;
+          sendAudioReply(reqId, { ok: true, channels: pcm }, [pcm.buffer]);
+        } catch (e) {
+          if (settled) return;
+          log('  ⚠ B50 Slide BGM 不可用 ' + String((s && s.url) || '') + '：' + b50ErrText(e));
+          sendAudioReply(reqId, { ok: false, error: b50ErrText(e) }, []);
+        }
+      }
+
+      async function handleBlob(s) {
+        if (settled || startedUpload) return;
+        const ab = s.buffer;
+        if (!ab || !ab.byteLength) { failTask('blob 为空'); return; }
+        startedUpload = true;
+        curPhase = 'uploading';
+        uploadBytes = ab.byteLength;
+        const upJobId = String(s.jobId || jobId);
+        const upName = String(s.name || outName);
+        let blob;
+        try { blob = new Blob([ab], { type: s.mime || 'video/mp4' }); } catch (e) { failTask('blob: ' + b50ErrText(e)); return; }
+        const mb = (blob.size / 1048576).toFixed(1);
+        log('  B50 成品已生成 ' + upName + '（' + mb + ' MB），开始上传 …');
+        curText.textContent = label + ' 上传中';
+        detailText.textContent = 'uploading ' + mb + ' MB';
+        progEl.style.width = '100%';
+        reportNow('uploading', { bytes: blob.size });
+        const url = BRIDGE + '/b50/upload?token=' + encodeURIComponent(TOKEN) + '&job_id=' + encodeURIComponent(upJobId);
+        try {
+          const r = await b50FetchTimeout(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'video/mp4' },
+            body: blob,
+          }, B50_UPLOAD_TIMEOUT_MS, jobAbort.signal);
+          const text = await r.text();
+          let parsed = null;
+          try { parsed = JSON.parse(text); } catch (e) { /* 非 JSON 留原文 */ }
+          if (!r.ok || !parsed || parsed.ok !== true) {
+            const detail = parsed ? JSON.stringify(parsed).slice(0, 200) : String(text || '').slice(0, 200);
+            throw new Error('HTTP ' + r.status + ' ' + detail);
+          }
+          if (settled) return;
+          const doneBytes = typeof parsed.bytes === 'number' ? parsed.bytes : blob.size;
+          log('✓ ' + label + ' 上传成功（' + mb + ' MB）' + (parsed.path ? ' path=' + parsed.path : ''));
+          doneCount++; doneText.textContent = doneCount;
+          curText.textContent = label + ' 完成';
+          detailText.textContent = 'done ' + mb + ' MB · ' + ((Date.now() - t0) / 1000).toFixed(0) + 's';
+          reportNow('done', { bytes: doneBytes });
+          finish(true);
+        } catch (e) {
+          if (settled) return;
+          failTask('upload: ' + b50ErrText(e));
+        }
+      }
+
+      beat = setInterval(() => {
+        if (settled) return;
+        // 定时心跳：即使 Worker 正在长时间准备音频/封装，也保持服务器租约。
+        if (curPhase === 'uploading') reportNow('uploading', { bytes: uploadBytes });
+        else reportNow(curPhase);
+      }, B50_HEARTBEAT_MS);
+
+      watch = setInterval(() => {
+        if (settled) return;
+        if (Date.now() - t0 > timeoutMs) {
+          failTask('timeout after ' + Math.round(timeoutMs / 1000) + 's');
+        }
+      }, 1000);
+
+      // 初始心跳：声明已领取，phase=preparing。
+      reportNow('preparing');
+
+      try {
+        worker = new Worker('/b50/b50-worker.js');
+      } catch (e) {
+        failTask('worker spawn: ' + b50ErrText(e));
+        return;
+      }
+
+      worker.onmessage = (ev) => {
+        if (settled) return;
+        const s = ev && ev.data;
+        if (!s || typeof s !== 'object') return;
+
+        if (s.type === 'log') {
+          log('  [b50] ' + String(s.message == null ? '' : s.message));
+          return;
+        }
+
+        if (s.type === 'need-audio') {
+          const reqId = s.reqId;
+          if (s.kind === 'sfx') {
+            b50HandleSfx(reqId, sendAudioReply).catch((e) => sendAudioReply(reqId, { ok: false, error: b50ErrText(e) }, []));
+          } else if (s.kind === 'song') {
+            handleSong(s, reqId);
+          } else if (s.kind === 'slide') {
+            handleSlide(s, reqId);
+          } else {
+            sendAudioReply(reqId, { ok: false, error: 'unknown audio kind: ' + String(s.kind) }, []);
+          }
+          return;
+        }
+
+        if (s.type === 'state') {
+          lastState = s;
+          if (startedUpload) {
+            // 已进入上传阶段：忽略 Worker 的 done/error 状态，成败只看 /b50/upload。
+            return;
+          }
+          if (s.phase === 'error' || s.error) {
+            failTask('worker state: ' + String(s.error || 'error'));
+            return;
+          }
+          const frames = Number(s.frames) || 0;
+          const total = Number(s.totalFrames) || 0;
+          const pct = total > 0 ? Math.max(0, Math.min(100, frames / total * 100)) : ((s.phase === 'muxing' || s.phase === 'done') ? 99 : 0);
+          progEl.style.width = pct.toFixed(1) + '%';
+          const elapsed = Number.isFinite(s.elapsedMs) ? s.elapsedMs : (Date.now() - t0);
+          const secs = (elapsed / 1000).toFixed(0);
+          const phaseText = s.phase === 'done' ? '封装完成，等待回传' : String(s.phase || '');
+          curText.textContent = label + ' ' + phaseText;
+          detailText.textContent = String(s.phase || '') + ' ' + frames + '/' + total + ' · ' + secs + 's';
+          curPhase = s.phase === 'done' ? 'muxing' : String(s.phase || curPhase);
+          // 任何 state 到达都立即刷新心跳（同时推进服务器侧进度）。
+          reportNow(curPhase);
+          return;
+        }
+
+        if (s.type === 'blob') {
+          handleBlob(s);
+          return;
+        }
+
+        if (s.type === 'error') {
+          const why = String(s.error || s.message || 'b50 worker error');
+          if (s.fatal === false) { log('  ⚠ B50 Worker 非致命错误：' + why); return; }
+          failTask('worker: ' + why);
+          return;
+        }
+
+        log('  · [b50] 未知消息类型 ' + String(s.type));
+      };
+      worker.onerror = (e) => {
+        if (settled) return;
+        let why = 'worker error';
+        if (e) {
+          const parts = [];
+          if (e.message) parts.push(String(e.message));
+          if (e.filename) parts.push(String(e.filename) + ':' + String(e.lineno || 0));
+          if (parts.length) why = parts.join(' @ ');
+          try { if (typeof e.preventDefault === 'function') e.preventDefault(); } catch (x) { /* ignore */ }
+        }
+        failTask('worker error: ' + why);
+      };
+      worker.onmessageerror = () => {
+        if (settled) return;
+        failTask('worker onmessageerror: 消息无法反序列化');
+      };
+
+      try {
+        worker.postMessage({
+          type: 'init',
+          jobId: task.job_id,
+          name: task.name,
+          b50: task.b50,
+          profile: task.profile,
+          origin: location.origin,
+        });
+      } catch (e) {
+        failTask('worker init: ' + b50ErrText(e));
+      }
+    });
+  }
+
+  /* ---------------- 主循环 ---------------- */
+  async function loop() {
+    let backoff = INTERVAL;
+    for (;;) {
+      if (!busy) {
+        let data = null;
+        try {
+          data = await fetchTask();
+          setState('ok', '在线待命');
+          backoff = INTERVAL;
+        } catch (e) {
+          setState('off', '连接失败');
+          pollText.textContent = `重试 ${Math.round(backoff / 1000)}s`;
+          log(`⚠ 拉取任务失败：${e.message}，${Math.round(backoff / 1000)}s 后重试`);
+          await sleep(backoff);
+          backoff = Math.min(backoff * 2, 30000);
+          continue;
+        }
+
+        emptyPolls++;
+        pollText.textContent = `已轮询 ${emptyPolls} 次`;
+
+        if (data && data.task) {
+          busy = true;
+          emptyPolls = 0;
+          const task = data.task;
+          const isB50 = task.kind === 'b50';
+          setState('busy', isB50 ? '正在渲染 B50' : '正在编码');
+          if (isB50) {
+            log(`→ 领取 B50 任务 ${task.job_id}（${task.name || ''}）`);
+            await runOneB50Task(task);
+          } else {
+            log(`→ 领取任务 ${data.task.chart_id} 槽${data.task.diff}（req ${String(data.task.request_id).slice(0, 18)}…）`);
+            await runOneTask(task);
+          }
+          busy = false;
+          curText.textContent = '空闲等待任务';
+          progEl.style.width = '0%';
+          setState('ok', '在线待命');
+          await sleep(BUSY_GAP);
+          continue;
+        }
+      }
+      await sleep(INTERVAL);
+    }
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /* ---------------- 启动 ---------------- */
+  verText.textContent = VERSION;
+  log('工作页启动');
+  log('B50 渲染分支已就绪（task.kind=b50 → /b50/b50-worker.js）');
+  log(`桥接地址 ${BRIDGE}`);
+  log(`编码参数 ${PX}px · ${FPS}fps · ${(BITRATE / 1e6).toFixed(1)}Mbps · 轮询 ${INTERVAL}ms`);
+  log('编码跑在 Worker 里，页面切后台不影响（实测后台可跑满全曲）。');
+  if (!window.isSecureContext) {
+    log('⚠ 当前不是安全上下文（非 https / 非 localhost）—— WebCodecs 不可用！');
+    log('  手机请通过 adb reverse 后用 http://127.0.0.1:8777/worker.html 访问。');
+  } else {
+    log('安全上下文已确认，WebCodecs 可用');
+  }
+  acquireWakeLock();
+
+  loop();
+})();
+</script>
+</body>
+</html>

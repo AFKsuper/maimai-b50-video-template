@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>B50 Worker Browser Test</title>
+<style>body{font-family:monospace;background:#111;color:#ddd;padding:16px}pre{white-space:pre-wrap}</style>
+</head>
+<body>
+<h3>B50 Worker 浏览器端测试（classic Worker → WebCodecs → MP4）</h3>
+<pre id="out">running…</pre>
+<script>
+  const out = document.getElementById('out');
+  const _log = console.log;
+  console.log = (...a) => { out.textContent += '\n' + a.join(' '); _log(...a); };
+  window.addEventListener('error', (e) => { out.textContent += '\n[page error] ' + e.message; });
+</script>
+<script type="module" src="/page.js"></script>
+</body>
+</html>
